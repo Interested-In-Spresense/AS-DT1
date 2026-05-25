@@ -28,16 +28,23 @@ int readTimeoutMs = 1500;
 String lastCommandSent = "";
 String sensorSummary = "No sensor data yet";
 String sensorPreview = "";
+String outputFormat = "ascii";
 int b1 = -1;
 int b2 = -1;
 int b3 = -1;
 int b4 = -1;
 
 boolean captureActive = false;
+boolean captureBinary = false;
+boolean captureBinaryStarted = false;
 boolean captureSeenBegin = false;
+boolean captureSeenBeginLine = false;
 long captureDeadlineMs = 0;
 int captureTimeoutMs = 3500;
+int captureIdleFinishMs = 150;
+int captureBinaryExpectedBytes = 1440;
 StringBuilder captureBuf = new StringBuilder();
+IntList captureBin = new IntList();
 
 FloatList lastDepthValues = new FloatList();
 int lastGridCols = 24;
@@ -48,7 +55,7 @@ void setup() {
   textFont(createFont("Consolas", 15));
   refreshPorts();
   appendLog("AS-DT1 CDC smoke test started");
-  appendLog("Keys: [r]efresh ports, [c]onnect, [x]disconnect, [1] ver, [2] sensorinfo, [3] format(show), [4] trigger(t), [5] format ascii");
+  appendLog("Keys: [r]efresh ports, [c]onnect, [x]disconnect, [1] ver, [2] sensorinfo, [3] format(show), [4] trigger(t), [5] format ascii, [6] format binz");
 }
 
 void draw() {
@@ -68,8 +75,9 @@ void draw() {
   fill(180);
   text("Use Up/Down to change selected port", 520, 56);
   text("Command mode: CDC (command + CR)", 520, 82);
-  text("Sensor key: [4] / ASCII set: [5]", 520, 108);
+  text("Sensor key: [4] / ASCII set: [5] / BINZ set: [6]", 520, 108);
   text("Capture: " + (captureActive ? "running" : "idle"), 520, 134);
+  text("Format: " + outputFormat, 520, 160);
 
   drawSensorPanel();
   drawDepthGrid();
@@ -97,6 +105,9 @@ void draw() {
 
   if (captureActive && millis() > captureDeadlineMs) {
     finishCapture("timeout");
+  }
+  if (captureActive && captureBinary && captureBin.size() > 0 && (millis() - lastRxMs) > captureIdleFinishMs) {
+    finishCapture("idle gap");
   }
 }
 
@@ -141,7 +152,11 @@ void keyPressed() {
   } else if (key == '4') {
     triggerAndCapture();
   } else if (key == '5') {
+    outputFormat = "ascii";
     sendCommand("format ascii");
+  } else if (key == '6') {
+    outputFormat = "binz";
+    sendCommand("format binz");
   } else if (key == 'g' || key == 'G') {
     logScrollLines = 0;
     appendLog("[VIEW] jump to latest");
@@ -249,34 +264,62 @@ void triggerAndCapture() {
   }
 
   captureActive = true;
+  captureBinary = outputFormat.equals("binz");
+  captureBinaryStarted = false;
   captureSeenBegin = false;
+  captureSeenBeginLine = false;
   captureBuf.setLength(0);
+  captureBin.clear();
   captureDeadlineMs = millis() + captureTimeoutMs;
   waitPrompt = false;
   rxBuf.setLength(0);
 
   sendCommandNoPromptWait("t");
-  appendLog("[INFO] waiting capture block: BEGIN MP ... END");
+  if (captureBinary) {
+    appendLog("[INFO] waiting binz capture block: BEGIN MP + raw bytes");
+  } else {
+    appendLog("[INFO] waiting capture block: BEGIN MP ... END");
+  }
 }
 
 void pollSerial() {
   while (asdt1 != null && asdt1.available() > 0) {
     int b = asdt1.read();
-    String p = printableByte(b);
-    rxBuf.append(p);
     lastRxMs = millis();
 
     if (captureActive) {
-      captureBuf.append(captureByteForText(b));
-      if (!captureSeenBegin && captureBuf.indexOf("BEGIN MP") >= 0) {
-        captureSeenBegin = true;
-        appendLog("[INFO] BEGIN MP detected");
-      }
-      if (captureSeenBegin && hasEndMarker(captureBuf)) {
-        finishCapture("end marker");
+      if (captureBinary) {
+        if (!captureBinaryStarted) {
+          captureBuf.append(captureByteForText(b));
+          if (!captureSeenBeginLine && captureBuf.indexOf("BEGIN MP") >= 0) {
+            captureSeenBeginLine = true;
+          }
+          if (captureSeenBeginLine && (captureBuf.indexOf("BEGIN MP\r\n") >= 0 || captureBuf.indexOf("BEGIN MP\n") >= 0)) {
+            captureBinaryStarted = true;
+            captureBin.clear();
+            appendLog("[INFO] BEGIN MP detected (binary)");
+          }
+        } else {
+          captureBin.append(b & 0xFF);
+          if (captureBin.size() >= captureBinaryExpectedBytes) {
+            finishCapture("size reached");
+          }
+        }
+      } else {
+        captureBuf.append(captureByteForText(b));
+        if (!captureSeenBegin && captureBuf.indexOf("BEGIN MP") >= 0) {
+          captureSeenBegin = true;
+          appendLog("[INFO] BEGIN MP detected");
+        }
+        if (captureSeenBegin && hasEndMarker(captureBuf)) {
+          finishCapture("end marker");
+        }
       }
       continue;
     }
+
+    String p = printableByte(b);
+    rxBuf.append(p);
 
     b1 = b2;
     b2 = b3;
@@ -317,6 +360,12 @@ void finishCapture(String reason) {
   if (!captureActive) {
     return;
   }
+
+  if (captureBinary) {
+    finishCaptureBinary(reason);
+    return;
+  }
+
   captureActive = false;
   appendLog("[INFO] capture finished: " + reason);
 
@@ -332,6 +381,126 @@ void finishCapture(String reason) {
   updateSensorSummaryFromCapture(payload);
 }
 
+void finishCaptureBinary(String reason) {
+  captureActive = false;
+  appendLog("[INFO] binz capture finished: " + reason + " bytes=" + captureBin.size());
+
+  if (captureBin.size() == 0) {
+    appendLog("[WARN] binz capture buffer empty");
+    sensorSummary = "No binz capture payload";
+    sensorPreview = "";
+    return;
+  }
+
+  appendLog("[CAPTURE-BIN] " + buildHexPreview(captureBin, 64));
+  updateSensorSummaryFromBinary();
+}
+
+void updateSensorSummaryFromBinary() {
+  FloatList zvals = decodeBinzZ(captureBin);
+
+  if (zvals.size() == 0) {
+    String quality = (captureBin.size() >= captureBinaryExpectedBytes) ? "complete" : "partial";
+    sensorSummary = "binz bytes=" + captureBin.size() + " (" + quality + ")";
+    sensorPreview = "Binz decode failed or frame too short.";
+    return;
+  }
+
+  lastDepthValues.clear();
+  for (int i = 0; i < zvals.size(); i++) {
+    lastDepthValues.append(zvals.get(i));
+  }
+
+  lastGridCols = 24;
+  lastGridRows = zvals.size() / lastGridCols;
+
+  float minV = Float.POSITIVE_INFINITY;
+  float maxV = Float.NEGATIVE_INFINITY;
+  float sumV = 0.0;
+  for (int i = 0; i < zvals.size(); i++) {
+    float v = zvals.get(i);
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+    sumV += v;
+  }
+  float avgV = sumV / zvals.size();
+
+  String quality = (captureBin.size() >= captureBinaryExpectedBytes) ? "complete" : "partial";
+  sensorSummary = "binz count=" + zvals.size() + " (" + quality + ") min=" + nf(minV, 1, 3) + " max=" + nf(maxV, 1, 3) + " avg=" + nf(avgV, 1, 3);
+  sensorPreview = buildCoordPreview(zvals, lastGridCols, 6);
+}
+
+FloatList decodeBinzZ(IntList data) {
+  FloatList raw = new FloatList();
+
+  // BINZ frame packs two 20-bit Z values into 5 bytes.
+  int blockBytes = 5;
+
+  int usable = (data.size() / blockBytes) * blockBytes;
+  if (usable < blockBytes) {
+    return raw;
+  }
+
+  for (int off = 0; off < usable; off += blockBytes) {
+    int z0 = (data.get(off + 0) << 12) | (data.get(off + 1) << 4) | (data.get(off + 2) >> 4);
+    int z1 = ((data.get(off + 2) & 0x0F) << 16) | (data.get(off + 3) << 8) | data.get(off + 4);
+
+    raw.append(z0 * 0.25);
+    raw.append(z1 * 0.25);
+  }
+
+  return reorderDepthRowsToPicture(raw, 24);
+}
+
+FloatList reorderDepthRowsToPicture(FloatList src, int cols) {
+  FloatList dst = new FloatList();
+  if (src == null || src.size() == 0 || cols <= 0) {
+    return dst;
+  }
+
+  int rows = src.size() / cols;
+  if (rows * cols != src.size()) {
+    return src;
+  }
+
+  // SDK MP output order -> picture order mapping for 24x24 (576 points).
+  if (rows == 24) {
+    int[] map576 = {
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+      288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311,
+      24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+      312, 313, 314, 315, 316, 317, 318, 319, 320, 321, 322, 323, 324, 325, 326, 327, 328, 329, 330, 331, 332, 333, 334, 335,
+      96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+      384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407,
+      120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+      408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426, 427, 428, 429, 430, 431,
+      192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215,
+      480, 481, 482, 483, 484, 485, 486, 487, 488, 489, 490, 491, 492, 493, 494, 495, 496, 497, 498, 499, 500, 501, 502, 503,
+      216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
+      504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526, 527,
+      48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+      336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359,
+      72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+      360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383,
+      144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167,
+      432, 433, 434, 435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448, 449, 450, 451, 452, 453, 454, 455,
+      168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
+      456, 457, 458, 459, 460, 461, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477, 478, 479,
+      240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263,
+      528, 529, 530, 531, 532, 533, 534, 535, 536, 537, 538, 539, 540, 541, 542, 543, 544, 545, 546, 547, 548, 549, 550, 551,
+      264, 265, 266, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287,
+      552, 553, 554, 555, 556, 557, 558, 559, 560, 561, 562, 563, 564, 565, 566, 567, 568, 569, 570, 571, 572, 573, 574, 575
+    };
+    for (int i = 0; i < map576.length; i++) {
+      dst.append(src.get(map576[i]));
+    }
+    return dst;
+  }
+
+  // Unknown row layout: keep original ordering.
+  return src;
+}
+
 void updateSensorSummaryFromCapture(String payload) {
   FloatList vals = extractNumericLines(payload);
   if (vals.size() == 0) {
@@ -342,26 +511,31 @@ void updateSensorSummaryFromCapture(String payload) {
     return;
   }
 
+  FloatList mapped = vals;
+  if (vals.size() == 576) {
+    mapped = reorderDepthRowsToPicture(vals, 24);
+  }
+
   lastDepthValues.clear();
-  for (int i = 0; i < vals.size(); i++) {
-    lastDepthValues.append(vals.get(i));
+  for (int i = 0; i < mapped.size(); i++) {
+    lastDepthValues.append(mapped.get(i));
   }
   lastGridCols = 24;
-  lastGridRows = vals.size() / lastGridCols;
+  lastGridRows = mapped.size() / lastGridCols;
 
   float minV = Float.POSITIVE_INFINITY;
   float maxV = Float.NEGATIVE_INFINITY;
   float sumV = 0.0;
-  for (int i = 0; i < vals.size(); i++) {
-    float v = vals.get(i);
+  for (int i = 0; i < mapped.size(); i++) {
+    float v = mapped.get(i);
     if (v < minV) minV = v;
     if (v > maxV) maxV = v;
     sumV += v;
   }
-  float avgV = sumV / vals.size();
+  float avgV = sumV / mapped.size();
 
-  sensorSummary = "capture count=" + vals.size() + "  min=" + nf(minV, 1, 3) + "  max=" + nf(maxV, 1, 3) + "  avg=" + nf(avgV, 1, 3);
-  sensorPreview = buildCoordPreview(vals, lastGridCols, 6);
+  sensorSummary = "capture count=" + mapped.size() + "  min=" + nf(minV, 1, 3) + "  max=" + nf(maxV, 1, 3) + "  avg=" + nf(avgV, 1, 3);
+  sensorPreview = buildCoordPreview(mapped, lastGridCols, 6);
 }
 
 FloatList extractNumericLines(String s) {
@@ -391,6 +565,19 @@ String captureByteForText(int b) {
   if (b == 10) return "\n";
   if (b >= 32 && b <= 126) return str((char)b);
   return " ";
+}
+
+String buildHexPreview(IntList data, int maxBytes) {
+  String out = "";
+  int n = min(maxBytes, data.size());
+  for (int i = 0; i < n; i++) {
+    if (i > 0) out += " ";
+    out += hex(data.get(i) & 0xFF, 2);
+  }
+  if (data.size() > maxBytes) {
+    out += " ...";
+  }
+  return out;
 }
 
 boolean endsWithPromptBytes() {
